@@ -169,7 +169,11 @@ class Deployment:
         for w in state_warnings(self.env, self.state):
             self.ui.warn(w)
         if self.options.dry_run:  # read-only: no lock, no writes
-            self._load_and_plan()
+            _, remote, plan = self._load_and_plan()
+            self.record.preview = {
+                "added": [o.path for o in plan.uploads if o.path not in remote],
+                "replaced": [o.path for o in plan.uploads if o.path in remote],
+                "deleted": [] if self.options.no_delete else [o.path for o in plan.deletes]}
             self.record.status = "dry-run"
             self.ui.echo("dry run: nothing was changed")
             return self.record

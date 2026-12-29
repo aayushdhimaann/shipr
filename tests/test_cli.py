@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import sys
 
 from click.testing import CliRunner
 
@@ -138,3 +141,49 @@ def test_status_does_not_print_a_missing_branch(project, monkeypatch):
     assert CliRunner().invoke(cli, ["deploy", "--ref", sha]).exit_code == 0
     r = CliRunner().invoke(cli, ["status"])
     assert "None" not in r.output and sha[:7] in r.output, r.output
+
+
+def test_ctrl_c_hidden_behind_a_runtime_error_is_still_an_interrupt(project, monkeypatch):
+    from shipr import engine
+
+    def interrupted_twice(*args, **kwargs):  # what paramiko does on a second Ctrl-C
+        try:
+            raise KeyboardInterrupt
+        finally:
+            raise RuntimeError("release unlocked lock")
+
+    monkeypatch.chdir(project.repo)
+    monkeypatch.setattr(engine, "deploy", interrupted_twice)
+    r = CliRunner().invoke(cli, ["deploy"])
+    assert r.exit_code == 130 and "interrupted" in r.output, r.output
+
+
+def test_dry_run_json_is_the_only_thing_on_stdout(project):
+    def shipr(*args):  # a real process: CliRunner can't see what build commands write
+        # UTF-8: text output has arrows, which a Windows pipe (cp1252) can't encode
+        return subprocess.run([sys.executable, "-m", "shipr.cli", "deploy", *args],
+                              cwd=project.repo, capture_output=True, encoding="utf-8",
+                              env={**os.environ, "PYTHONUTF8": "1"})
+
+    project.write_config("build:\n  commands: [echo building]\n")
+    project.write("keep.txt", "1")
+    project.write("old.txt", "1")
+    project.commit()
+    assert shipr().returncode == 0
+    (project.repo / "old.txt").unlink()
+    project.write("keep.txt", "22")
+    project.write("new.txt", "1")
+    sha = project.commit()
+
+    r = shipr("--dry-run", "--format", "json")
+    assert r.returncode == 0, r.stderr
+    assert json.loads(r.stdout) == {"commit": sha, "environment": "prod", "added": ["new.txt"],
+                                    "replaced": ["keep.txt"], "deleted": ["old.txt"]}
+    assert "building" in r.stderr and "upload  new.txt" in r.stderr
+    assert project.remote_files() == {"keep.txt", "old.txt"}
+    kept = shipr("--dry-run", "--format", "json", "--no-delete")
+    assert json.loads(kept.stdout)["deleted"] == []
+
+    r = shipr("--format", "json")  # without --dry-run: refused, nothing deployed
+    assert r.returncode == 2 and "needs --dry-run" in r.stderr and not r.stdout
+    assert project.remote_files() == {"keep.txt", "old.txt"}

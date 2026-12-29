@@ -93,6 +93,8 @@ class DeployRecord(_Record):
     files_done: bool = False  # every planned file operation was attempted (some may have failed)
     hooks: HookState = "none"
     manifest_saved: bool = False  # (history itself: a deploy whose history failed exits non-zero)
+    # dry run only: paths the deploy would add, replace and delete; never stored
+    preview: dict[str, list[str]] | None = Field(default=None, exclude=True)
 
     @property
     def changed(self) -> bool:

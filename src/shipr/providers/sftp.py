@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import logging
 import os
 import posixpath
 import re
@@ -22,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -39,6 +41,10 @@ from ..errors import (
 )
 from ..paths import app_dir
 from .base import Provider, RemoteStat, park_name, tmp_name
+
+# paramiko's transport thread logs its own tracebacks (a slow or missing SSH banner, say). With no
+# logging configured, Python would print them to the terminal; shipr reports the error itself.
+logging.getLogger("paramiko").addHandler(logging.NullHandler())
 
 T = TypeVar("T")
 TRANSIENT = (paramiko.SSHException, EOFError, socket.timeout, ConnectionError)
@@ -165,6 +171,19 @@ def _attrs(sftp: paramiko.SFTPClient, path: str) -> paramiko.SFTPAttributes | No
         return sftp.stat(path)
     except FileNotFoundError:
         return None
+
+
+@contextmanager
+def _close_after(chan: paramiko.Channel, seconds: float) -> Iterator[None]:
+    """paramiko waits forever for the server's answer to a channel request (start SFTP, run a
+    command). Closing the channel after `seconds` ends that wait with an SSHException."""
+    timer = threading.Timer(seconds, chan.close)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 class _Expired(Exception):
@@ -296,7 +315,10 @@ class SFTPProvider(Provider):
                 last = e
             if attempt < self.cfg.retries:
                 self._backoff(attempt)
-        raise ProviderError(f"could not connect to {self.describe()}: {last}")
+        why = str(last) or type(last).__name__
+        if why == "No existing session":  # paramiko's words for a handshake that never finished
+            why = f"the server did not complete the SSH handshake within {self.cfg.timeout:g}s"
+        raise ProviderError(f"could not connect to {self.describe()}: {why}")
 
     def _connect_once(self) -> None:
         self.close()
@@ -323,12 +345,31 @@ class SFTPProvider(Provider):
             )
             key = client.get_transport().get_remote_server_key()
             self._check_pin(key)  # a pin wins even when known_hosts accepted the key
+            sftp = self._open_sftp(client)
         except BaseException:
             client.close()
             raise
         self.host_fingerprint = describe_key(key)
-        self.client, self._sftp = client, client.open_sftp()
-        self._sftp.get_channel().settimeout(max(self.cfg.timeout, 30))
+        self.client, self._sftp = client, sftp
+
+    def _open_sftp(self, client: paramiko.SSHClient) -> paramiko.SFTPClient:
+        """client.open_sftp(), but a server that never answers fails after `timeout` instead of
+        hanging: on opening the channel, starting the subsystem, or the SFTP handshake."""
+        limit, start = self.cfg.timeout, time.monotonic()
+        try:
+            chan = client.get_transport().open_session(timeout=limit)
+            chan.settimeout(limit)
+            with _close_after(chan, limit):
+                chan.invoke_subsystem("sftp")
+                sftp = paramiko.SFTPClient(chan)
+        except (paramiko.SSHException, OSError, EOFError) as e:
+            why = (f"no answer within {limit:g}s" if time.monotonic() - start >= limit
+                   else str(e) or type(e).__name__)
+            raise paramiko.SSHException(
+                f"SSH login worked, but no SFTP session could be started ({why}). Check that "
+                "SFTP is enabled and working on the server") from e
+        chan.settimeout(max(limit, 30))  # per request from here on
+        return sftp
 
     def _check_pin(self, key: paramiko.PKey) -> None:
         if self.cfg.host_key and key.fingerprint not in self.cfg.host_key:
@@ -716,7 +757,8 @@ class SFTPProvider(Provider):
             chan = transport.open_session(timeout=self.cfg.timeout)
             try:
                 chan.set_combine_stderr(True)
-                chan.exec_command(full)
+                with _close_after(chan, self.cfg.timeout):  # the server's "started", not the run
+                    chan.exec_command(full)
                 out = _read_lines(chan, deadline, on_output)
                 left = None if deadline is None else deadline - time.monotonic()
                 if out is None or not chan.status_event.wait(left):
@@ -788,7 +830,7 @@ class SFTPProvider(Provider):
         clients: list[paramiko.SFTPClient] = []
         for _ in range(n):
             try:
-                clients.append(self.client.open_sftp())
+                clients.append(self._open_sftp(self.client))
             except (paramiko.SSHException, OSError, EOFError):
                 break  # the server allows fewer sessions: use the ones it gave
         if len(clients) < 2:

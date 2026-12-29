@@ -836,7 +836,7 @@ def test_hashing_falls_back_when_the_server_refuses_more_channels(project, ssh_s
     with provider(project) as p:
         want = upload_numbered(p, remote, tmp_path, n=6)
         p.exec_allowed = False
-        monkeypatch.setattr(paramiko.SSHClient, "open_sftp", lambda self: (_ for _ in ()).throw(
+        monkeypatch.setattr(SFTPProvider, "_open_sftp", lambda self, client: (_ for _ in ()).throw(
             paramiko.ChannelException(1, "administratively prohibited")))
         assert p.sha256(list(want)) == want  # one file at a time, on the main channel
 
