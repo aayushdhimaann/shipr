@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0 (2026-12-29)
+
+- `shipr deploy --dry-run --format json` prints the plan as JSON on stdout (`commit`,
+  `environment`, and the `added`, `replaced` and `deleted` paths), for CI and approval steps.
+  Messages and build output go to stderr. Text output is unchanged.
+- A server that logs you in but never starts SFTP, or never answers a command request, now fails
+  after `sftp.timeout` with an explanation instead of hanging.
+- A slow or missing SSH banner, or pressing Ctrl-C twice, no longer prints a traceback.
+
 ## 0.2.0 (2026-11-24)
 
 ### Security

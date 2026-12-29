@@ -88,7 +88,7 @@ uvx shipr --help
 uv tool upgrade shipr
 
 # or straight from GitHub, pinned to a release tag
-uv tool install git+https://github.com/aayushdhimaann/shipr@v0.2.0
+uv tool install git+https://github.com/aayushdhimaann/shipr@v0.3.0
 
 # or from a local clone
 git clone https://github.com/aayushdhimaann/shipr && cd shipr
@@ -385,6 +385,7 @@ Exports the commit, builds, plans, asks, uploads and records.
 | `-y, --yes` | Answer yes to the production confirmation and to deletions. Required when not in a terminal. |
 | `--no-delete` | Never delete remote files in this run; they stay on the server and are offered again next time. If keeping them is all that's left to do, the deploy is "up to date": no hooks run and nothing is recorded |
 | `--trust` | As for `test` |
+| `--format json` | With `--dry-run` only: print the plan as JSON on stdout. Everything else, including build output, goes to stderr |
 
 ```bash
 shipr deploy -e staging                   # deploy the env's branch (or HEAD)
@@ -393,6 +394,26 @@ shipr deploy -e staging --ref v1.4.2      # a tag
 shipr deploy -e staging --ref 3f2a9c1     # a specific commit
 shipr deploy -e production --yes          # non-interactive (CI)
 ```
+
+For an approval step, save the plan and have the reviewer read it:
+
+```bash
+shipr deploy -e production --dry-run --format json > plan.json
+```
+
+```json
+{
+  "commit": "3f2a9c1d5b7e4a0f9c2d8e6b1a4f7c3e9d0b5a21",
+  "environment": "production",
+  "added": ["assets/index-8f3a.js"],
+  "replaced": ["index.html"],
+  "deleted": ["assets/index-1b2c.js"]
+}
+```
+
+After approval, deploy that commit with `--ref <commit>`, because a branch can move in the
+meantime. The plan is a snapshot: the server can change before the deploy, and `shipr.yml` is read
+from your working folder, not from the commit.
 
 ### `shipr status -e ENV`
 Shows the deployed commit and branch, whether your branch has moved since, any interrupted deploy
@@ -520,7 +541,7 @@ the `shipr unlock -e ENV --id <deploy id>` command the error prints.
 **Deploy from CI** (GitHub Actions example):
 
 ```yaml
-- run: uv tool install shipr==0.2.0  # pin the version in CI
+- run: uv tool install shipr==0.3.0  # pin the version in CI
 - run: shipr deploy -e production --yes
   env:
     SHIPR_PROD_PASSWORD: ${{ secrets.SHIPR_PROD_PASSWORD }}

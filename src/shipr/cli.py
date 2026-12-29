@@ -3,7 +3,10 @@ engine (deploy, rollback) and admin (status, history, unlock, test)."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import json
+import os
 import signal
 import sys
 from pathlib import Path
@@ -27,6 +30,14 @@ class _Failure(click.ClickException):
         self.exit_code = exit_code
 
 
+def _interrupted(e: BaseException | None) -> bool:
+    """Was Ctrl-C the cause? A second press can land in paramiko's lock handling and surface as a
+    RuntimeError ("release unlocked lock") that hides the KeyboardInterrupt."""
+    while e is not None and not isinstance(e, KeyboardInterrupt):
+        e = e.__context__
+    return e is not None
+
+
 class ShiprGroup(click.Group):
     """Turns expected failures into clean messages + exit codes (no tracebacks)."""
 
@@ -35,7 +46,11 @@ class ShiprGroup(click.Group):
             return super().invoke(ctx)
         except ShiprError as e:
             raise _Failure(str(e), e.exit_code) from e
-        except KeyboardInterrupt:
+        except click.Abort:  # Ctrl-C at a prompt: click already says "Aborted!"
+            raise
+        except (KeyboardInterrupt, RuntimeError) as e:
+            if not _interrupted(e):
+                raise
             raise _Failure("interrupted. If files were being deployed, the progress so far was "
                            "saved: run the same command again to finish",
                            EXIT_INTERRUPTED) from None
@@ -58,6 +73,21 @@ def make_ui() -> UI:
             "`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server).\n"
             "Trust it and remember it?", default=False)
     return UI(echo=click.echo, confirm=confirm, trust_host=trust_host)
+
+
+@contextlib.contextmanager
+def _stdout_to_stderr():
+    """Keep stdout for a JSON document: shipr's messages go to stderr, and so does the output of
+    build commands and hooks, which write straight to file descriptor 1."""
+    sys.stdout.flush()
+    saved = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        with contextlib.redirect_stdout(sys.stderr):
+            yield
+    finally:
+        os.dup2(saved, 1)
+        os.close(saved)
 
 
 class Ctx:
@@ -162,13 +192,23 @@ def _exit_for(record: DeployRecord) -> None:
 @yes_option
 @no_delete_option
 @trust_option
+@click.option("--format", "output_format", type=click.Choice(["text", "json"]), default="text",
+              show_default=True, help="json (with --dry-run): print the plan on stdout.")
 @click.pass_obj
-def deploy(obj: Ctx, env_name, ref, dry_run, yes, no_delete, trust) -> None:
+def deploy(obj: Ctx, env_name, ref, dry_run, yes, no_delete, trust, output_format) -> None:
     """Deploy a commit to an environment."""
-    cfg, env = obj.env(env_name)
-    opts = engine.DeployOptions(dry_run=dry_run, yes=yes, no_delete=no_delete,
-                                trust_new_host=trust)
-    _exit_for(engine.deploy(cfg, env, ref, opts, make_ui()))
+    as_json = output_format == "json"
+    if as_json and not dry_run:  # refused before anything runs: never a surprise real deploy
+        raise click.UsageError("--format json needs --dry-run")
+    with _stdout_to_stderr() if as_json else contextlib.nullcontext():
+        cfg, env = obj.env(env_name)
+        opts = engine.DeployOptions(dry_run=dry_run, yes=yes, no_delete=no_delete,
+                                    trust_new_host=trust)
+        record = engine.deploy(cfg, env, ref, opts, make_ui())
+    if as_json:
+        click.echo(json.dumps({"commit": record.commit, "environment": record.environment,
+                               **record.preview}, indent=2))
+    _exit_for(record)
 
 
 @cli.command()
@@ -278,7 +318,10 @@ def _sigterm(_signum, _frame):
 
 def main() -> None:
     signal.signal(signal.SIGTERM, _sigterm)
-    cli()
+    try:
+        cli()
+    finally:  # a second Ctrl-C while Python shuts down must not change the outcome
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
 
 
 if __name__ == "__main__":
